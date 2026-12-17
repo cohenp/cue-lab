@@ -6,6 +6,7 @@ chrome.action.onClicked.addListener(async tab => {
       files: ['panel.js']
     });
   } catch {
+    console.warn('Cue Lab could not inject the panel into the active tab.');
     await chrome.action.setBadgeText({tabId: tab.id, text: '!'});
     return;
   }

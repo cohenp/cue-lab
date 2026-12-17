@@ -1,0 +1,106 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cue Lab timing fixture</title>
+<style>
+  body { margin: 2rem auto; padding: 0 1rem; max-width: 48rem; font: 1rem/1.55 system-ui; color: #edf4f8; background: #14202b }
+  video { display: block; width: 100%; margin: 1rem 0 }
+  input, button { font: inherit; padding: .45em }
+  input { width: 5em }
+</style>
+<h1>Cue Lab timing fixture</h1>
+<p>A local scene with spoken dialogue and a browser-native subtitle track. Estimate a correction from the audio, then apply it and replay the scene. Positive values delay captions.</p>
+<video controls preload="metadata" src="/video.webm"></video>
+<label>Injected subtitle delay (seconds) <input type="number" min="-30" max="30" value="4" step="0.1"></label>
+<button id="estimate">Estimate correction</button>
+<button id="apply" disabled>Apply</button>
+<button id="undo" disabled>Undo</button>
+<p id="status" role="status"></p>
+<script type="module">
+  const captions = await fetch('./captions.json').then(response => response.json());
+  const shifted = delay => captions.map(({start, end}) => [start + delay, end + delay]);
+  const video = document.querySelector('video');
+  const input = document.querySelector('input');
+  const estimate = document.querySelector('#estimate');
+  const apply = document.querySelector('#apply');
+  const undo = document.querySelector('#undo');
+  const status = document.querySelector('#status');
+  const requestedDetector = new URLSearchParams(location.search).get('detector');
+  const detector = ['silero', 'hybrid', 'energy-refined'].includes(requestedDetector) ? requestedDetector : 'energy';
+  const diagnostics = new URLSearchParams(location.search).has('diagnostics');
+  const track = video.addTextTrack('subtitles', 'Fixture dialogue', 'en');
+  track.mode = 'showing';
+  const worker = new Worker('./worker.mjs', {type: 'module'});
+  let correction = null;
+  let audio;
+
+  async function loadAudio() {
+    const context = new OfflineAudioContext(1, 1, 16000);
+    const response = await fetch(video.src);
+    if (!response.ok) throw new Error('Audio could not load.');
+    return context.decodeAudioData(await response.arrayBuffer());
+  }
+
+  function render(delay) {
+    for (const cue of [...track.cues]) track.removeCue(cue);
+    shifted(delay).forEach(([start, end], index) => {
+      if (end > 0) track.addCue(new VTTCue(Math.max(0, start), end, captions[index].text));
+    });
+  }
+
+  function reset() {
+    if (!input.checkValidity()) return;
+    correction = null;
+    render(input.valueAsNumber);
+    apply.disabled = undo.disabled = true;
+    status.textContent = '';
+  }
+  input.addEventListener('input', reset);
+  estimate.onclick = async () => {
+    if (!input.reportValidity()) return;
+    estimate.disabled = input.disabled = apply.disabled = undo.disabled = true;
+    render(input.valueAsNumber);
+    status.textContent = 'Estimating…';
+    try {
+      audio ??= await loadAudio();
+      const duration = Math.min(30, audio.duration);
+      const samples = audio.getChannelData(0).slice(0, Math.round(duration * audio.sampleRate));
+      worker.postMessage({samples, sampleRate: audio.sampleRate, cues: shifted(input.valueAsNumber),
+        start: 0, duration, detector, diagnostics}, [samples.buffer]);
+    } catch {
+      estimate.disabled = input.disabled = false;
+      status.textContent = 'Could not decode the dialogue audio.';
+    }
+  };
+  worker.onmessage = ({data}) => {
+    if (diagnostics) {
+      if (data.diagnostics) status.dataset.diagnostics = JSON.stringify(data.diagnostics);
+      else delete status.dataset.diagnostics;
+    }
+    correction = data.correction;
+    estimate.disabled = input.disabled = false;
+    apply.disabled = !correction || correction.seconds === 0;
+    status.textContent = data.error ? 'Detector failed: ' + data.error : correction
+      ? (correction.seconds === 0 ? 'Already synced. No shift needed.' :
+        'Suggested correction: ' + correction.seconds.toFixed(1) + ' s.') +
+        ' Worker compute: ' + data.elapsed.toFixed(1) + ' ms.'
+      : 'No reliable correction.';
+  };
+  worker.onerror = () => {
+    estimate.disabled = input.disabled = false;
+    status.textContent = 'The timing worker could not finish.';
+  };
+  apply.onclick = () => {
+    render(input.valueAsNumber + correction.seconds);
+    apply.disabled = true;
+    undo.disabled = false;
+    status.textContent = 'Correction applied.';
+  };
+  undo.onclick = () => {
+    render(input.valueAsNumber);
+    apply.disabled = false;
+    undo.disabled = true;
+    status.textContent = 'Original fixture timing restored.';
+  };
+  reset();
+</script>

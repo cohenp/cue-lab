@@ -1,59 +1,83 @@
 (() => {
+let shift;
+
+function setTiming(cue, [start, end]) {
+  if (start > cue.endTime) cue.endTime = end;
+  cue.startTime = start;
+  cue.endTime = end;
+}
+
+function hasTiming(cue, [start, end]) {
+  return cue.startTime === start && cue.endTime === end;
+}
+
+function restore() {
+  if (!shift) return ['undo-unavailable', 'No shift to undo in this frame.'];
+  const {video, track, entries} = shift;
+  shift = undefined;
+  const live = new Set(video.isConnected && [...video.textTracks].includes(track) ? track.cues : []);
+  let restored = 0;
+  for (const [cue, {original, applied}] of entries) {
+    if (!live.has(cue) || !hasTiming(cue, applied)) continue;
+    try {
+      setTiming(cue, original);
+      if (hasTiming(cue, original)) restored++;
+    } catch {
+      // Leave other cues eligible for restoration.
+    }
+  }
+  if (restored === entries.size) return ['undone', 'Original times restored.'];
+  const message = `Restored ${restored} of ${entries.size} cues. The player changed the track or its timing.`;
+  return [restored ? 'undo-partial' : 'undo-unavailable', message];
+}
+
+function subtitleTracks(video) {
+  return [...video.textTracks].filter(track => ['captions', 'subtitles'].includes(track.kind));
+}
+
 function adjust(seconds) {
-  const key = '__cueLabShift';
-  const saved = globalThis[key];
-  if (saved && saved.entries.some(({cue, applied}) =>
-    cue.startTime !== applied[0] || cue.endTime !== applied[1])) {
-    return 'Player changed cue timing. Reload the page to clear this test.';
-  }
-  function set(cue, [start, end]) {
-    if (start > cue.endTime) cue.endTime = end;
-    cue.startTime = start;
-    cue.endTime = end;
-  }
-  if (seconds === 0) {
-    if (!saved) return 'No shift to undo in this frame.';
-    for (const {cue, original} of saved.entries) set(cue, original);
-    delete globalThis[key];
-    return 'Original times restored.';
-  }
+  if (seconds === 0) return restore();
   const videos = [...document.querySelectorAll('video')].filter(v => !v.paused && !v.ended);
-  const tracks = videos.flatMap(v => [...v.textTracks]).filter(t =>
-    ['captions', 'subtitles'].includes(t.kind) && t.mode !== 'disabled' && t.cues?.length);
-  const visible = tracks.filter(t => t.mode === 'showing');
-  const candidates = visible.length ? visible : tracks;
-  if (videos.length !== 1 || candidates.length !== 1) return 'Play one video with one readable track.';
-  const cues = [...candidates[0].cues];
-  if (saved && (saved.track !== candidates[0] || saved.entries.length !== cues.length ||
-      cues.some(cue => !saved.originals.has(cue)))) {
-    return 'Track changed. Undo before shifting another track.';
+  if (videos.length !== 1) return ['refused', 'Play one video to shift subtitles.'];
+  const [video] = videos;
+  const tracks = subtitleTracks(video);
+  const readable = tracks.filter(track => track.mode !== 'disabled' && track.cues?.length);
+  if (readable.length !== 1 || tracks.some(track => track.mode === 'showing' && !track.cues?.length)) {
+    return ['refused', 'Shift requires one readable track and no showing track still loading.'];
   }
-  const originals = saved?.originals ?? new Map(cues.map(c => [c, [c.startTime, c.endTime]]));
-  const entries = cues.map(cue => {
-    const original = originals.get(cue);
-    const start = Math.max(0, original[0] + seconds);
-    return {cue, original, applied: [start, Math.max(start + 0.001, original[1] + seconds)]};
-  });
-  for (const {cue, applied} of entries) set(cue, applied);
-  globalThis[key] = {track: candidates[0], originals, entries};
-  return 'Shifted ' + entries.length + ' cues by ' + seconds + 's. Check visible playback.';
+  const [track] = readable;
+  const cues = [...track.cues];
+  if (shift && (shift.video !== video || shift.track !== track || shift.entries.size !== cues.length ||
+      cues.some(cue => !shift.entries.has(cue) || !hasTiming(cue, shift.entries.get(cue).applied)))) {
+    return ['invalidated', 'Player changed the track or cue timing. Use Undo before shifting again.'];
+  }
+  shift ??= {video, track, entries: new Map()};
+  for (const cue of cues) {
+    const original = shift.entries.get(cue)?.original ?? [cue.startTime, cue.endTime];
+    const end = original[1] + seconds;
+    const start = original[0] + seconds;
+    // Negative cues stay inactive. Only cues that cross zero need clipping.
+    const applied = [end > 0 ? Math.max(0, start) : start, end];
+    try {
+      setTiming(cue, applied);
+      if (!hasTiming(cue, applied)) throw new Error('Cue rejected the timestamp.');
+      shift.entries.set(cue, {original, applied});
+    } catch {
+      shift.entries.set(cue, {original, applied: [cue.startTime, cue.endTime]});
+      const [, message] = restore();
+      return ['write-failed', 'Shift failed. ' + message];
+    }
+  }
+  return ['shifted', `Shifted ${cues.length} cues by ${seconds}s. Check visible playback.`];
 }
 
 
 function inspect() {
-// Return counts only. Never change track modes.
-return (
-(() => Array.from(document.querySelectorAll('video'), video => ({
-  playing: !video.paused && !video.ended,
-  tracks: Array.from(video.textTracks)
-    .filter(t => ['subtitles', 'captions'].includes(t.kind))
-    .map(t => ({
-      mode: t.mode,
-      count: t.cues?.length ?? null,
-      // Relative reach helps spot live tracks with only a few buffered cues.
-      ahead: t.cues ? Array.from(t.cues).some(c => c.startTime >= video.currentTime + 30) : false
-    }))
-})))()); }
+  return Array.from(document.querySelectorAll('video'), video => ({
+    playing: !video.paused && !video.ended,
+    tracks: subtitleTracks(video).map(track => ({mode: track.mode, count: track.cues?.length ?? null}))
+  }));
+}
 const mountKey = '__cueLabPrivatePanel';
 if (globalThis[mountKey]?.isConnected) {
   globalThis[mountKey].shadowRoot.querySelector('button').focus();
@@ -61,6 +85,7 @@ if (globalThis[mountKey]?.isConnected) {
 }
 
 const host = document.createElement('div');
+host.setAttribute('data-cue-lab-panel', '');
 host.style.cssText = 'all:initial;position:fixed;top:16px;right:16px;z-index:2147483647;max-width:calc(100vw - 32px)';
 const shadow = host.attachShadow({mode: 'open'});
 shadow.innerHTML = `
@@ -88,33 +113,39 @@ button:focus-visible { outline:2px solid #a9ffdf }
   <p id="status" role="status">Play one video with subtitles enabled.</p>
 </section>`;
 const status = shadow.querySelector('#status');
-function refresh() {
+let revision = 0;
+function report(result, message) {
+  status.textContent = message;
+  status.dataset.result = result;
+  status.dataset.revision = String(++revision);
+}
+function refresh(announce = false) {
   const videos = inspect();
-  shadow.querySelector('#tracks').textContent = videos.map((video, index) => {
+  const summary = shadow.querySelector('#tracks');
+  summary.dataset.videos = JSON.stringify(videos);
+  summary.textContent = videos.map((video, index) => {
     const tracks = video.tracks.map(track =>
       track.mode + (track.count === null ? ' (cues unavailable)' : ' (' + track.count + ' cues)')
     ).join(', ');
     return 'Video ' + (index + 1) + (video.playing ? ' playing' : ' paused') +
       ' · ' + (tracks || 'no browser subtitle tracks');
   }).join(' | ') || 'No video found in the main page.';
+  if (announce) report('refreshed', 'Track list refreshed.');
 }
 function apply(seconds) {
   try {
-    status.textContent = adjust(seconds);
+    report(...adjust(seconds));
   } catch {
-    status.textContent = 'Shift failed. Reload the page to restore the original timing.';
+    report('error', 'Shift failed. Reload the page to restore the original timing.');
   }
   refresh();
 }
 for (const button of shadow.querySelectorAll('[data-shift]')) {
   button.addEventListener('click', () => apply(Number(button.dataset.shift)));
 }
-shadow.querySelector('#refresh').addEventListener('click', refresh);
+shadow.querySelector('#refresh').addEventListener('click', () => refresh(true));
 shadow.querySelector('#close').addEventListener('click', () => {
-  if (globalThis.__cueLabShift) {
-    apply(0);
-    if (globalThis.__cueLabShift) return;
-  }
+  if (shift) apply(0);
   host.remove();
   delete globalThis[mountKey];
 });
