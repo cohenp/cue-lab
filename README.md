@@ -1,49 +1,101 @@
 # Cue Lab
 
-A Chrome extension prototype for adjusting subtitle timing on HTML5 video. Cue Lab reads native subtitle cues and can apply a reversible five-second shift. It runs locally and requires no account, backend or API key.
+Cue Lab is a Chrome extension for fixing out-of-sync subtitles on HTML5 video. The idea is simple: if subtitles are not in time with the video, wither a few seconds ahead of or behind the dialogue, the extension should automatically re-align them for perfect synchronization. 
 
-## Load the extension
+The extension supports manual timing adjustments and the automatic sync feature that estimates the delay by comparing speech in the video's audio with subtitle timestamps is still in development. Everything runs locally, without a backend or API key.
 
-1. Open `chrome://extensions` and enable **Developer mode**.
-2. Select **Load unpacked** and choose `probe/` for the popup or `private-panel/` for the in-page testing controls.
-3. On a page with a playing video and captions enabled, click the Cue Lab toolbar action. The private panel can also open with **Alt+Shift+Y** if the shortcut is available.
+## What works so far
 
-Both builds inspect browser subtitle cues. Use the private panel to shift the main-page video. Shifting requires one readable track and no showing track that is still loading. Undo and Close restore cues still on the live track whose timestamps match Cue Lab’s last write. Reload clears changes.
+- Inspect native HTML5 subtitle tracks and shift cues by five seconds.
+- Undo timing changes without reloading the page.
+- Capture a 30-second window of playback audio and estimate a subtitle offset.
+- Review and apply a suggested correction, or leave the subtitles unchanged if the estimate is inconclusive.
 
-## Development
+Cue Lab is still a prototype. It relies on access to native browser subtitle tracks, so it does not work with every video player. 
 
-Run `node timing-lab/serve.mjs` and open `http://127.0.0.1:4178` for the local timing fixture. It decodes an original, quiet scene voiced by Windows text-to-speech, detects speech activity in a worker and applies the estimate to a real browser subtitle track. The detector uses audio energy as a baseline. No tab capture, microphone access or audio upload is involved. Run `node --test timing-lab/align.test.mjs` to check the estimator and `node timing-lab/playback-test.mjs` to compare idle playback, a +4-second delay and already-synced playback in Chrome for Testing.
+## How automatic sync works
 
-To compare Silero, save the [Silero v6.2 ONNX model](https://raw.githubusercontent.com/snakers4/silero-vad/v6.2/src/silero_vad/data/silero_vad.onnx) to `dist/timing-models/silero-vad-v6.2.onnx`. Open the lab with `?detector=silero` or set `CUE_TIMING_DETECTOR=silero` for the playback test. Both detectors use the same alignment thresholds. Set `CUE_TIMING_VIDEO` and `CUE_TIMING_CAPTIONS` to absolute paths for a local WebM and its JSON cues. Set `CUE_TIMING_REPORT_ONLY=1` to record inaccurate or inconclusive timing results without ending the comparison early.
+Rather than transcribing the audio or comparing spoken words with subtitle text, Cue Lab looks at **when people are speaking** and compares that with **when subtitles appear**.
 
-Use `?detector=hybrid` or `CUE_TIMING_DETECTOR=hybrid` to try agreement between Silero and the energy detector. If Silero cannot establish a precise offset alone, hybrid mode requires its best distinct peak to clear the existing confidence margin and the energy detector to agree within half a second. A hybrid estimate within half a second of zero is left unchanged.
+The timing lab compares four approaches to voice activity detection:
 
-Hybrid Sync checks offsets up to 40 seconds in either direction when comparing matches. A match beyond 30 seconds can block a suggestion, and suggested corrections are limited to 30 seconds in either direction.
+| Mode | Method |
+| --- | --- |
+| `energy` | Audio energy baseline |
+| `silero` | Silero voice activity detection using an ONNX model |
+| `hybrid` | Agreement between neural and energy-based estimates, with additional alignment checks |
+| `energy-refined` | Frequency-focused audio analysis with short-gap smoothing |
 
-If neither hybrid check accepts a result, the lab can also score how much detected speech falls inside the captions. This handles captions that remain visible after a line ends. This fallback requires speech and a strong match in both halves of the clip, along with a clear lead over competing offsets.
+The alignment algorithm scores candidate offsets using speech activity, subtitle coverage and pauses. Hybrid mode searches up to 40 seconds in either direction, but limits suggested corrections to 30 seconds. If competing offsets are too close in confidence, the estimator can decline to suggest a correction.
 
-If speech fills at least 40% of a window, hybrid Sync can also check whether caption pauses line up with pauses in speech. This check discounts overlap expected from coverage alone and treats single-tick gaps between cues as transitions. It limits each pause to two seconds of weight when ranking alternatives and requires agreement with the original overlap estimate. The confidence margin and correction limit still apply.
+Corrections are applied directly to existing subtitle cue timestamps through the browser's TextTrack API, rather than through a separate subtitle overlay.
 
-Use `?detector=energy-refined` or `CUE_TIMING_DETECTOR=energy-refined` for the experimental model-free detector. It emphasizes the dialogue frequency range and joins short gaps. Alignment uses a constant caption-coverage budget and compares distinct peaks using the existing confidence thresholds. The original energy and hybrid modes remain available for comparison.
+## Try it locally
 
-## Extension Sync prototype
+### Manual subtitle adjustment
 
-With the Silero model in place, run `node timing-lab/package-extension.mjs` and load `dist/cue-lab-sync` as an unpacked extension in Chrome 116 or later. Open the panel on a playing video with one readable subtitle track, choose **Arm 30-second audio buffer**, let playback continue for 30 seconds, then choose **Sync**. **Apply correction** confirms a suggestion, and **Undo** restores the original cue times. Audio is captured from the tab and held in memory. Pause, seek, rate changes, closing the panel, and navigation stop collection. An applied shift can still survive a seek.
+1. Clone this repository.
+2. Open `chrome://extensions` and enable Developer mode.
+3. Click **Load unpacked** and select the `private-panel/` directory.
+4. Open an HTML5 video with a readable subtitle track and enable captions.
+5. Open Cue Lab from the extension toolbar.
 
-For the real-audio integration test, pass a local WebM and caption JSON through `CUE_TIMING_VIDEO` and `CUE_TIMING_CAPTIONS`, then run `node tests/extension-sync.mjs`. The test expects a 55-second black video with the validated dialogue excerpt starting at 20 seconds, and the first subtitle deliberately delayed to 27 seconds. It verifies early Sync refusal, rollover beyond 30 seconds, the visible correction at 24 seconds, persistence after seeking, and visible Undo at 28 seconds. Set `CUE_SYNC_HEADED=1` to test with a visible browser.
+The `probe/` directory can also be loaded separately as a subtitle inspection tool.
 
-Set `CUE_SYNC_BENCHMARK=1` for the same integration test to record five-second playback samples with capture off and armed, plus frame counts, stalls, and response time while Sync runs. The Sync metrics are printed even when the estimator abstains. Use `CUE_SYNC_BENCHMARK=full` for a matched 30-second comparison of capture off and armed without the Apply, seek, and Undo checks.
+### Experimental automatic sync
 
-Set `CUE_SYNC_REPEAT=3` to run three independent captures with both the +4-second delay and the already-synced control. Set `CUE_SYNC_OFFSETS` to a comma-separated list, such as `0,4,7,10,-10,20`, to try other offsets. The test expects corrections within half a second, no shift for an already-synced track, and abstention beyond the correction limit. For a longer padded dialogue fixture with the same first cue at 27 seconds, set `CUE_SYNC_PLAY_FROM` to the video time at which to arm capture. Run the default integration test for the visible Apply, seek, and Undo checks.
+Requires Chrome 116 or later and Node.js.
 
-There is no JavaScript build step. Run `npm ci` followed by `npx puppeteer browsers install chrome` to set up Chrome for Testing. Run `node tests/compatibility.mjs --fixture` for a local extension test, or `node tests/compatibility.mjs` for the full checklist. Add `--site FlyStream` to run one site, `--headed` to see the test browser, or `--out <directory>` to start a separate report. The runner writes each result to `dist/compatibility` by default and skips completed entries on restart. It uses an isolated browser profile and keeps subtitle text and screenshots out of reports.
+Download the [Silero v6.2 ONNX model](https://raw.githubusercontent.com/snakers4/silero-vad/v6.2/src/silero_vad/data/silero_vad.onnx) and save it to `dist/timing-models/silero-vad-v6.2.onnx`.
 
-Use `--retry-browser-errors` for one additional attempt at inconclusive browser-control failures. The JSONL journal preserves the earlier result and the CSV and Markdown reports show the latest result for each site.
+```sh
+npm ci
+node timing-lab/package-extension.mjs
+```
 
-To exercise the two playback recipes in headed Chrome, run `node tests/compatibility.mjs --headed --site FlyStream --site Cinefork --out dist/compatibility-pilots`. The pilot waits for a feature-length video whose clock is advancing. Cinefork uses its Native video subtitles setting. Reports record setup progress separately from Cue Lab’s timing checks.
+Load `dist/cue-lab-sync` as an unpacked extension. While a video is playing, open the panel, select **Arm 30-second audio buffer**, wait 30 seconds and select **Sync**. Review the estimate before applying it. Use **Undo** to restore the original timing.
 
-Run `python tests/check.py` with Playwright and Chromium installed to check track inspection. For syntax checks, run `node --check` on JavaScript files in both extension folders.
+Audio capture is initiated by the user and held in memory. No audio is uploaded.
 
-Use the [compatibility checklist](docs/compatibility-checklist.csv) to record subtitle access, timestamp edits, visible changes, persistence after seeking and Undo as separate results. See the [player research](docs/player-families.md) for what has been verified and the [original survey](FIELDNOTES.md) for earlier observations.
+## Development and testing
 
-Automatic sync is a future milestone. The current priority is verifying that manual shifts visibly work across different player implementations.
+The timing lab provides a controlled environment for comparing detectors and testing known subtitle offsets.
+
+```sh
+node timing-lab/serve.mjs
+```
+
+Open `http://127.0.0.1:4178`. Switch detectors using `?detector=silero`, `?detector=hybrid` or `?detector=energy-refined`.
+
+To set up the automated browser tests:
+
+```sh
+npm ci
+npx puppeteer browsers install chrome
+```
+
+```sh
+node --test timing-lab/align.test.mjs
+node timing-lab/playback-test.mjs
+node tests/compatibility.mjs --fixture
+```
+
+The test suite covers alignment accuracy, already-synchronized playback, visible subtitle changes, seeking and undo behavior. Additional integration tests in `tests/extension-sync.mjs` use local audio fixtures and support repeated captures, configurable offsets and playback performance benchmarks.
+
+## Repository structure
+
+| Directory | Purpose |
+| --- | --- |
+| `probe/` | Subtitle track inspection |
+| `private-panel/` | Manual timing controls |
+| `timing-lab/` | Speech detection, alignment and extension packaging |
+| `tests/` | Automated browser and integration tests |
+| `docs/` | Player research and compatibility tracking |
+
+## Current limitations
+
+The main challenge is compatibility across different video players. Some players use custom subtitle rendering instead of native HTML5 tracks, which prevents Cue Lab from accessing their cues. In the future Cue Lab will be able to access and sync the subtitles as well. Automatic synchronization also depends on the audio containing enough useful speech and pauses to distinguish the correct offset from other candidates.
+
+The current focus is improving player compatibility and testing automatic sync against a wider range of real audio.
+
+For more background, see the [player research](docs/player-families.md), [compatibility checklist](docs/compatibility-checklist.csv) and [field notes](FIELDNOTES.md).
