@@ -5,8 +5,14 @@
   "description": "Show a local subtitle test panel on the current tab.",
   "permissions": [
     "activeTab",
-    "scripting"
+    "scripting",
+    "tabCapture",
+    "offscreen"
   ],
+  "minimum_chrome_version": "116",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "action": {
     "default_title": "Show Cue Lab test panel"
   },

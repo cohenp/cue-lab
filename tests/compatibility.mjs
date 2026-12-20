@@ -942,7 +942,17 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+export {action, dismissPlayerPopup, locateCue, move, navigate, observe, setCaptions, startPlayer, timingMatches};
+
+export async function closeCaptionRecognizer() {
+  if (!recognizer) return;
+  await recognizer.then(worker => worker.terminate()).catch(() => {});
+  recognizer = undefined;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

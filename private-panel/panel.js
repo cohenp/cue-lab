@@ -35,17 +35,23 @@ function subtitleTracks(video) {
   return [...video.textTracks].filter(track => ['captions', 'subtitles'].includes(track.kind));
 }
 
-function adjust(seconds) {
-  if (seconds === 0) return restore();
+function selectTrack() {
   const videos = [...document.querySelectorAll('video')].filter(v => !v.paused && !v.ended);
-  if (videos.length !== 1) return ['refused', 'Play one video to shift subtitles.'];
+  if (videos.length !== 1) return {error: 'Play one video to shift subtitles.'};
   const [video] = videos;
   const tracks = subtitleTracks(video);
   const readable = tracks.filter(track => track.mode !== 'disabled' && track.cues?.length);
   if (readable.length !== 1 || tracks.some(track => track.mode === 'showing' && !track.cues?.length)) {
-    return ['refused', 'Shift requires one readable track and no showing track still loading.'];
+    return {error: 'Shift requires one readable track and no showing track still loading.'};
   }
   const [track] = readable;
+  return {video, track};
+}
+
+function adjust(seconds) {
+  if (seconds === 0) return restore();
+  const {video, track, error} = selectTrack();
+  if (error) return ['refused', error];
   const cues = [...track.cues];
   if (shift && (shift.video !== video || shift.track !== track || shift.entries.size !== cues.length ||
       cues.some(cue => !shift.entries.has(cue) || !hasTiming(cue, shift.entries.get(cue).applied)))) {
@@ -110,9 +116,125 @@ button:focus-visible { outline:2px solid #a9ffdf }
     <button id="refresh">Refresh tracks</button>
     <button id="close">Close</button>
   </div>
+  <div>
+    <button id="arm">Arm 30-second audio buffer</button>
+    <button id="sync" disabled>Sync</button>
+    <button id="apply-sync" disabled>Apply correction</button>
+  </div>
+  <p id="audio-buffer"></p>
   <p id="status" role="status">Play one video with subtitles enabled.</p>
 </section>`;
 const status = shadow.querySelector('#status');
+const arm = shadow.querySelector('#arm');
+const sync = shadow.querySelector('#sync');
+const applySync = shadow.querySelector('#apply-sync');
+const buffer = shadow.querySelector('#audio-buffer');
+let armed;
+let proposal;
+const send = (operation, payload) => chrome.runtime.sendMessage({target: 'cue-worker', operation, ...payload});
+const resetProposal = () => { proposal = undefined; applySync.disabled = true; };
+const mediaEvents = ['seeking', 'ratechange', 'emptied', 'pause', 'waiting', 'ended'];
+
+function disarm() {
+  if (!armed) return;
+  clearInterval(armed.timer);
+  for (const event of mediaEvents) armed.video.removeEventListener(event, interrupted);
+  armed = undefined;
+  arm.textContent = 'Arm 30-second audio buffer';
+  sync.disabled = true;
+  buffer.textContent = '';
+  delete buffer.dataset.total;
+  resetProposal();
+  return send('stop').catch(() => {});
+}
+function interrupted() {
+  void disarm();
+  report('capture-stopped', 'Playback changed. Arm again to collect a continuous sample.');
+}
+arm.onclick = async event => {
+  if (!event.isTrusted) return;
+  arm.disabled = true;
+  try {
+    if (armed) {
+      await disarm();
+      report('capture-stopped', 'Audio buffer cleared.');
+      return;
+    }
+    const target = selectTrack();
+    if (target.error || target.video.playbackRate !== 1) throw new Error(target.error || 'Play at normal speed to sync.');
+    armed = target;
+    for (const event of mediaEvents) target.video.addEventListener(event, interrupted);
+    const result = await send('arm');
+    if (result.error) throw new Error(result.error);
+    if (armed !== target) return;
+    sync.disabled = false;
+    target.timer = setInterval(async () => {
+      const state = await send('status').catch(() => null);
+      if (armed !== target) return;
+      if (!videoStillPresent(target)) { interrupted(); return; }
+      if (state?.error) { interrupted(); return; }
+      if (!state) return;
+      buffer.textContent = `${Math.floor(state.seconds)} / 30 seconds buffered`;
+      buffer.dataset.total = state.total;
+    }, 500);
+    arm.textContent = 'Stop audio buffer';
+    report('capture-armed', 'Buffering tab audio locally. Sync is ready after 30 seconds of playback.');
+  } catch (error) {
+    await disarm();
+    report('sync-error', error.message);
+  } finally {
+    arm.disabled = false;
+  }
+};
+function videoStillPresent(target) {
+  return host.isConnected && target.video.isConnected;
+}
+sync.onclick = async event => {
+  if (!event.isTrusted || !armed) return;
+  resetProposal();
+  const target = armed;
+  const {video, track} = target;
+  const selected = selectTrack();
+  if (selected.video !== video || selected.track !== track || shift) {
+    return report('sync-error', 'Select the original track and undo any current shift before syncing.');
+  }
+  const mediaTime = video.currentTime;
+  const measuredAt = performance.timeOrigin + performance.now();
+  const entries = Array.from(track.cues, cue => [cue, [cue.startTime, cue.endTime]]);
+  sync.disabled = true;
+  report('sync-analyzing', 'Checking buffered audio against the selected captions…');
+  try {
+    const result = await send('sync', {mediaTime, measuredAt, cues: entries.map(([, times]) => times)});
+    if (armed !== target) return;
+    if (result.error) throw new Error(result.error);
+    status.dataset.bufferSeconds = String(result.secondsBuffered);
+    status.dataset.capturedSeconds = String(result.secondsCaptured);
+    status.dataset.evidence = JSON.stringify(result.evidence);
+    if (!result.correction) return report('sync-uncertain', 'No reliable correction.');
+    const {seconds} = result.correction;
+    if (!seconds) return report('sync-aligned', 'No timing shift needed.');
+    proposal = {video, track, entries, seconds};
+    applySync.disabled = false;
+    report('sync-suggested', `Suggested correction: ${seconds.toFixed(1)} s.`);
+  } catch (error) {
+    if (armed === target) report('sync-error', error.message);
+  } finally {
+    if (armed === target) sync.disabled = false;
+  }
+};
+applySync.onclick = event => {
+  if (!event.isTrusted || !proposal) return;
+  const {video, track, entries, seconds} = proposal;
+  resetProposal();
+  const selected = selectTrack();
+  const live = new Set(track.cues);
+  if (shift || selected.video !== video || selected.track !== track || live.size !== entries.length ||
+      entries.some(([cue, times]) => !live.has(cue) || !hasTiming(cue, times))) {
+    return report('invalidated', 'Caption timing changed. Run Sync again.');
+  }
+  void disarm();
+  apply(seconds);
+};
 let revision = 0;
 function report(result, message) {
   status.textContent = message;
@@ -141,10 +263,11 @@ function apply(seconds) {
   refresh();
 }
 for (const button of shadow.querySelectorAll('[data-shift]')) {
-  button.addEventListener('click', () => apply(Number(button.dataset.shift)));
+  button.addEventListener('click', () => { resetProposal(); apply(Number(button.dataset.shift)); });
 }
 shadow.querySelector('#refresh').addEventListener('click', () => refresh(true));
 shadow.querySelector('#close').addEventListener('click', () => {
+  void disarm();
   if (shift) apply(0);
   host.remove();
   delete globalThis[mountKey];

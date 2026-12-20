@@ -1,12 +1,12 @@
-import {env, InferenceSession, Tensor} from '/ort/ort.wasm.min.mjs';
+import {env, InferenceSession, Tensor} from './ort/ort.wasm.min.mjs';
 
 env.wasm.numThreads = 1;
-env.wasm.wasmPaths = '/ort/';
+env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
 let session;
 
 export async function sileroActivity(samples, sampleRate) {
   if (sampleRate !== 16000) throw new Error('Silero requires 16 kHz input in this lab.');
-  session ??= InferenceSession.create('/silero.onnx', {executionProviders: ['wasm']});
+  session ??= InferenceSession.create(new URL('./silero.onnx', import.meta.url).href, {executionProviders: ['wasm']});
   const model = await session;
   const frame = 512;
   const context = 64;
